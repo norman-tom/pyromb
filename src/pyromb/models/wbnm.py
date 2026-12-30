@@ -26,8 +26,19 @@ class WBNM(Model):
                        "STREAM_LAG_FACTOR": 1}
         self._subAreas: list[SubArea] = []
 
-    def getVector(self, traveller: Traveller):
+    def getVector(self, traveller: Traveller) -> str:
+        """Generate a WBNM runfile template from a connected catchment.
+
+        Use a fresh traveller at the outlet for each export. SINK marks
+        the downstream terminal. A missing basin, a basin named SINK or
+        a non-printable or overlength field raises ValueError.
+        """
+        if traveller.position() != traveller.getStart():
+            raise ValueError("WBNM export requires a fresh Traveller at the outlet")
+        self._subAreas.clear()
         self._subAreaFactory(traveller)
+        if not self._subAreas:
+            raise ValueError("WBNM export requires at least one basin")
         return \
             self._createCodeBlock("preamble")   + \
             self._createCodeBlock("status")     + \
@@ -56,6 +67,8 @@ class WBNM(Model):
         while(traveller.position() != traveller._endSentinel):
             if isinstance(traveller.getNode(traveller.position()), Basin):
                 subArea = SubArea(traveller.getNode(traveller.position()))
+                if str(subArea.name).strip().casefold() == "sink":
+                    raise ValueError("WBNM reserves SINK for the downstream terminal")
                 subArea.streamChannel = len(traveller.up(traveller.position())) != 0
                 subArea.dsNodeIndex = self._getDsIndex(traveller, traveller.position())
                 self._subAreas.append(subArea)
@@ -77,7 +90,7 @@ class WBNM(Model):
         if isinstance(traveller.getNode(ds), Basin):
             return ds
         if isinstance(traveller.getNode(ds), Confluence):
-            if traveller.getNode(ds).isOut() == True:
+            if traveller.getNode(ds).isOut:
                 return traveller._endSentinel
         return self._getDsIndex(traveller, ds)
 
@@ -126,18 +139,14 @@ class WBNM(Model):
         would make up a single value block, and is part of the 'TOPOLOGY_BLOCK'. 
         The value block is 12 characters wide with space padding.  
         """
-        try:
-            string = str(value)
-            if len(string) > 12:
-                raise ValueError(f"Maximum string length is 12 characters, but {value} was {len(value)}")
-        except ValueError:
-            raise ValueError("cannot parse argument into a string")
+        string = str(value)
+        if not string.isprintable():
+            raise ValueError("WBNM fields cannot contain control characters")
+        if len(string) > 12:
+            raise ValueError(f"WBNM fields allow at most 12 characters, received {len(string)}")
         if isinstance(value, float) or isinstance(value, int):
             return string.rjust(12, ' ')
-        elif isinstance(string, str):
-            return string.ljust(12, ' ')
-        else:
-            raise ValueError("value must be a string or float")
+        return string.ljust(12, ' ')
 
     def _createCodeBlock(self, blockName: str):
         """A code block is the grouping of values per the Runfile specification.
@@ -296,14 +305,10 @@ class SubArea(Basin):
     """
 
     def __init__(self, basin: Basin):
-        self._x: float = basin._x
-        self._y:float = basin._y
-        self._type: int = basin._type
-        self._name: str = basin._name
+        x, y = basin.coordinates()
+        super().__init__(name=basin.name, x=x, y=y, area=basin.area, fi=basin.fi)
         self._out: Point
         self._streamChannel: bool
-        self._area: float = basin._area
-        self._fi: float = basin._fi
         self._dsNodeIndex: int
         self._dsSubArea: SubArea
 
