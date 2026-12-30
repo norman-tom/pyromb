@@ -1,53 +1,58 @@
+"""Write paired URBS commands and catchment attributes for a connected network."""
+
 import csv
 from enum import Enum
 from io import StringIO
+from numbers import Integral
 
 from ..core.attributes.basin import Basin
 from ..core.attributes.confluence import Confluence
-from ..core.traveller import Traveller
 from ..core.model import Model
+from ..core.traveller import Traveller
 
 
 class UrbsVectorWriter:
-    """Writes URBS .vec file commands following proper URBS text-based command structure.
-    Implements the traversal logic from URBS_logic.md and RORBvURBS_logic.md
-    """
+    """Write the control file and record the basin indices used by rain commands."""
 
     def __init__(self, model_name: str = "URBS_Model") -> None:
+        """Start a single export with no basin indices assigned."""
         self._storedHydro: list[int] = []
         self._runningHydro: bool = False
         self._stateVector = []
         self._commandVector = []
         self._model_name = model_name
-        self._subcatchment_index_map = {}  # Map positions to subcatchment indices
+        self.subcatchment_index_map: dict[int, int] = {}
+        self._reserved: set[int] = set()
+        self._next_index = 1
 
     def step(self, traveller: Traveller) -> None:
-        """ 
-        Calculate action to take at current step and generate URBS command.
-        
-        Parameters
-        ----------
-        traveller : Traveller
-            The traveller for the catchment being built. 
-        """
+        """Generate the command for the current traversal step."""
         self._state(traveller)
         if self._stateVector:
             self._control(self._stateVector[-1], traveller)
 
     def build_vec_file(self, traveller: Traveller) -> str:
-        """ 
-        Builds the URBS .vec file content with proper header and commands.
-            
-        Returns:
-        -------
-        str
-            The complete .vec file content with header and commands
-        """
-        # Traverse catchment to generate commands
+        """Build the control file and assign indices on this connected catchment."""
+        # Reserve even those explicit indices whose basins are visited last.
+        for pos, node in enumerate(traveller._catchment._vertices):
+            if isinstance(node, Confluence) and not traveller.up(pos):
+                raise ValueError(f"URBS requires a basin at each headwater, found confluence {node.name!r}")
+            if not isinstance(node, Basin):
+                continue
+            index = getattr(node, "index", None)
+            if index is None:
+                continue
+            if isinstance(index, bool) or not isinstance(index, Integral) or index < 1:
+                raise ValueError(f"URBS basin {node.name!r} requires a positive integer index")
+            if index in self._reserved:
+                raise ValueError(f"Duplicate URBS basin index {index} at {node.name!r}")
+            self._reserved.add(int(index))
+            self.subcatchment_index_map[pos] = int(index)
+
         while traveller._pos != traveller._endSentinel:
             self.step(traveller)
 
-        # Generate control vector. 
+        # Generate control vector.
         vec_content = f"{self._model_name}\n"
         vec_content += "MODEL: SPLIT\n"
         vec_content += "USES: L CS U\n"
@@ -62,7 +67,7 @@ class UrbsVectorWriter:
 
     def _state(self, traveller: Traveller) -> None:
         """Store the current state of the traveller and determine URBS command.
-        
+
         URBS Command Logic:
         - RAIN: Start hydrograph at headwater subcatchment
         - ADD RAIN: Add subcatchment inflow to running hydrograph
@@ -70,7 +75,7 @@ class UrbsVectorWriter:
         - GET: Retrieve stored hydrograph and combine with tributary flow
         - ROUTE: Route through reach without local inflow
         - PRINT: Output results at designated nodes
-        
+
         Parameters
         ----------
         traveller : Traveller
@@ -81,7 +86,7 @@ class UrbsVectorWriter:
 
         if i == traveller._endSentinel:
             ret = (0, i)  # End of traversal
-        if (self._runningHydro == False) and (isinstance(traveller._catchment._vertices[i], Basin)):
+        if not self._runningHydro and isinstance(traveller._catchment._vertices[i], Basin):
             # Start of new branch - use RAIN command
             self._runningHydro = True
             traveller.next()
@@ -104,8 +109,8 @@ class UrbsVectorWriter:
             # Route without local inflow - use ROUTE command
             traveller.next()
             if traveller._pos == traveller._endSentinel:
-                ret = (0, i)  # If there is no DS reach, its the end.  
-            else: 
+                ret = (0, i)  # If there is no DS reach, its the end.
+            else:
                 ret = (5, i)  # otherwise ROUTE
         else:
             # Default case
@@ -126,80 +131,25 @@ class UrbsVectorWriter:
         """
         command_code, pos = code
 
-        try:
-            if command_code == 1:  # RAIN - Start branch at headwater
-                self._generate_rain_command(pos, traveller)
+        if command_code in (1, 2):
+            action = "RAIN" if command_code == 1 else "ADD RAIN"
+            self._reach_command(f"{action} #{self._get_subcatchment_index(pos)}", pos, traveller)
+        elif command_code == 3:
+            self._commandVector.append("STORE.")
+        elif command_code == 4:
+            self._commandVector.append("GET.")
+        elif command_code == 5:
+            # A confluence has no nominated basin from which to inherit THRU properties.
+            self._reach_command("ROUTE", pos, traveller)
+        elif command_code in (0, 7):
+            self._generate_print_command(pos, traveller)
 
-            elif command_code == 2:  # ADD RAIN - Add subcatchment inflow
-                self._generate_add_rain_command(pos, traveller)
-
-            elif command_code == 3:  # STORE - Store hydrograph at junction
-                self._commandVector.append("STORE.")
-
-            elif command_code == 4:  # GET - Retrieve stored hydrograph
-                self._commandVector.append("GET.")
-
-            elif command_code == 5:  # ROUTE - Route without local inflow
-                self._generate_route_command(pos, traveller)
-
-            elif command_code in (0, 7):  # PRINT - Output at node, always print at end. 
-                self._generate_print_command(pos, traveller)
-
-        except Exception as e:
-            # Fallback for errors
-            self._commandVector.append(f"! Error generating command for code {command_code} at position {pos}: {str(e)}")
-
-    def _generate_rain_command(self, pos: int, traveller: Traveller) -> None:
-        """Generate RAIN command for headwater subcatchment."""
-        basin = traveller._catchment._vertices[pos]
+    def _reach_command(self, action: str, pos: int, traveller: Traveller) -> None:
+        """Append a rain or routing command with reach length in km and slope in m/m."""
         reach = traveller.getReach(pos)
-
-        # Get or create subcatchment index
-        subcatchment_index = self._get_subcatchment_index(pos, basin)
-        length_km = reach.length() / 1000
-
-        command = f"RAIN #{subcatchment_index} L={length_km:.3f}"
-
-        # Add slope parameter if available (URBS uses m/m, not %)
-        if hasattr(reach, 'slope') and reach.slope is not None:
-            slope_mm = reach.slope  # Assume internal format is m/m
-            command += f" Sc={slope_mm:.6f}"
-
-        self._commandVector.append(command)
-
-    def _generate_add_rain_command(self, pos: int, traveller: Traveller) -> None:
-        """Generate ADD RAIN command for subcatchment."""
-        basin = traveller._catchment._vertices[pos]
-        reach = traveller.getReach(pos)
-
-        # Get or create subcatchment index
-        subcatchment_index = self._get_subcatchment_index(pos, basin)
-        length_km = reach.length() / 1000
-
-        command = f"ADD RAIN #{subcatchment_index} L={length_km:.3f}"
-
-        # Add slope parameter if available (URBS uses m/m, not %)
-        if hasattr(reach, 'slope') and reach.slope is not None:
-            slope_mm = reach.slope  # Assume internal format is m/m
-            command += f" Sc={slope_mm:.6f}"
-
-        self._commandVector.append(command)
-
-    def _generate_route_command(self, pos: int, traveller: Traveller) -> None:
-        """Generate ROUTE command for routing without local inflow."""
-        reach = traveller.getReach(pos)
-
-        # Use position as subcatchment reference for routing properties
-        subcatchment_index = pos
-        length_km = reach.length() / 1000
-
-        command = f"ROUTE THRU #{subcatchment_index} L={length_km:.3f}"
-
-        # Add slope parameter if available (URBS uses m/m, not %)
-        if hasattr(reach, 'slope') and reach.slope is not None:
-            slope_mm = reach.slope  # Assume internal format is m/m
-            command += f" Sc={slope_mm:.6f}"
-
+        command = f"{action} L={reach.length() / 1000:.3f}"
+        if reach.slope is not None:
+            command += f" Sc={reach.slope:.6f}"
         self._commandVector.append(command)
 
     def _generate_print_command(self, pos: int, traveller: Traveller) -> None:
@@ -208,135 +158,66 @@ class UrbsVectorWriter:
         node_name = node.name if hasattr(node, 'name') else f"Node_{pos}"
         self._commandVector.append(f"PRINT. {node_name}")
 
-    def _get_subcatchment_index(self, pos: int, basin: Basin) -> int:
-        """Get or create subcatchment index for basin."""
-        if pos not in self._subcatchment_index_map:
-            # Use basin index if available, otherwise use position
-            if hasattr(basin, 'index') and basin.index is not None:
-                self._subcatchment_index_map[pos] = basin.index
-            else:
-                # Create sequential index
-                self._subcatchment_index_map[pos] = len(self._subcatchment_index_map) + 1
-
-        return self._subcatchment_index_map[pos]
+    def _get_subcatchment_index(self, pos: int) -> int:
+        """Assign unnumbered basins in rain-command order, skipping explicit IDs."""
+        if pos not in self.subcatchment_index_map:
+            while self._next_index in self._reserved:
+                self._next_index += 1
+            self.subcatchment_index_map[pos] = self._next_index
+            self._next_index += 1
+        return self.subcatchment_index_map[pos]
 
 
 class UrbsCatWriter:
-    """Writes URBS .cat file containing subcatchment data in CSV format.
-    """
+    """Write basin attributes in input order using the vector writer's indices."""
 
-    def __init__(self) -> None:
-        pass
-
-    def build_cat_file(self, traveller: Traveller, subcatchment_index_map: dict = None) -> str:
-        """Generate URBS .cat file content with subcatchment data.
-        
-        Parameters
-        ----------
-        traveller : Traveller
-            The traveller that traversed the catchment.
-        subcatchment_index_map : dict
-            Mapping of positions to subcatchment indices
-            
-        Returns:
-        -------
-        str
-            The complete .cat file content in CSV format
-        """
+    def build_cat_file(self, traveller: Traveller, subcatchment_index_map: dict[int, int]) -> str:
+        """Join commands to rows by their shared vertex in this connected catchment."""
         csv_output = StringIO()
         writer = csv.writer(csv_output)
+        writer.writerow(["Index", "Name", "Area", "Imperviousness", "IL", "CL"])
 
-        # Write header - URBS .cat file format
-        writer.writerow(['Index', 'Name', 'Area', 'Imperviousness', 'IL', 'CL'])
-
-        # Extract and write subcatchment data
-        subcatchments = self._extract_subcatchments(traveller)
-
-        for subcatchment in subcatchments:
-            pos = subcatchment['position']
-            basin = subcatchment['basin']
-
-            # Get index from mapping or use sequential
-            if subcatchment_index_map and pos in subcatchment_index_map:
-                index = subcatchment_index_map[pos]
-            elif hasattr(basin, 'index') and basin.index is not None:
-                index = basin.index
-            else:
-                index = pos
-
-            name = basin.name if hasattr(basin, 'name') else f"Sub_{index}"
-            area = basin.area if hasattr(basin, 'area') else 0.0
-            imperviousness = basin.fi if hasattr(basin, 'fi') else 0.0
-            il = basin.il if hasattr(basin, 'il') else 0.0  # Initial Loss
-            cl = basin.cl if hasattr(basin, 'cl') else 2.5  # Continuing Loss (default)
-
-            writer.writerow([index, name, area, imperviousness, il, cl])
+        for pos, basin in enumerate(traveller._catchment._vertices):
+            if not isinstance(basin, Basin):
+                continue
+            index = subcatchment_index_map[pos]
+            il = getattr(basin, "il", 0.0)
+            cl = getattr(basin, "cl", 2.5)
+            writer.writerow([index, basin.name, basin.area, basin.fi, il, cl])
 
         return csv_output.getvalue()
 
-    def _extract_subcatchments(self, traveller: Traveller) -> list:
-        """Extract all basin subcatchments from the catchment."""
-        subcatchments = []
-
-        for i, vertex in enumerate(traveller._catchment._vertices):
-            if isinstance(vertex, Basin):
-                subcatchments.append({
-                    'position': i,
-                    'basin': vertex
-                })
-
-        return subcatchments
-
 
 class URBS(Model):
-    """Create URBS model files for input to the URBS runoff routing model.
-    
-    This implementation follows the proper URBS approach as outlined in the documentation:
-    - Generates separate .vec and .cat files
-    - Uses text-based commands instead of numeric codes
-    - Handles proper unit conversions (m/m for slope)
-    - Implements depth-first traversal logic for URBS command generation
-    """
+    """Generate paired URBS control and catchment files from a fresh traveller."""
 
     class Header(Enum):
+        """Delimit the two files in the combined model string."""
+
         CONTROL = "[[CONTROL]]",
         CATCHMENT = "[[CATCHMENT]]"
 
-    def __init__(self, model_name: str = "URBS_Model"):
+    def __init__(self, model_name: str = "URBS_Model") -> None:
+        """Use the same model name for the title and referenced catchment file."""
         self.model_name = model_name
 
     def getVector(self, traveller: Traveller) -> str:
-        """Generate the URBS control and catchment content.
-        
-        Parameters
-        ----------
-        traveller : Traveller
-            The traveller for traversing the catchment.
-            
-        Returns:
-        -------
-        str
-            The .vec file and .cat strings concatonated together with headers '[[CONTROL]]' and '[[CATCHMENT]]'.
+        """Return both files with a shared index for each basin.
+
+        Explicit basin indices must be unique positive integers. Unnumbered
+        basins receive the lowest available number in rain-command order.
         """
+        if traveller.position() != traveller.getStart() or traveller._colour.any():
+            raise ValueError("URBS export requires a fresh Traveller")
 
-        # Create writers
         vector_writer = UrbsVectorWriter(self.model_name)
-        cat_writer = UrbsCatWriter()
-
-        # Generate control string
         traveller.next()
         vec_content = vector_writer.build_vec_file(traveller)
-
-        # Generate catchment string
-        cat_content = cat_writer.build_cat_file(traveller)
-
-        # return both as a concatenated string to keep interface consistent, will split later.
+        cat_content = UrbsCatWriter().build_cat_file(traveller, vector_writer.subcatchment_index_map)
         return f"{URBS.Header.CONTROL.value}\n{vec_content}\n{URBS.Header.CATCHMENT.value}\n{cat_content}"
-    
+
     def splitVector(self, vector: str) -> tuple[str, str]:
-        """
-        Split the generated vector into a control string and catchment definition string. 
-        """
+        """Separate the combined model string into .vec and .cat text."""
         control_line_idx = 0
         catchment_line_idx = 0
         lines = vector.splitlines()
@@ -351,5 +232,5 @@ class URBS(Model):
 
         control_content = "\n".join(lines[control_line_idx+1: catchment_line_idx])
         catchment_content = "\n".join(lines[catchment_line_idx+1:])
-        
+
         return control_content.strip('\n'), catchment_content.strip('\n')
