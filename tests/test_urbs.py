@@ -5,7 +5,7 @@ from io import StringIO
 
 import pytest
 
-from pyromb import URBS, Builder, Catchment, Traveller
+import pyromb
 from pyromb.core.attributes.basin import Basin
 from pyromb.core.attributes.confluence import Confluence
 from pyromb.core.attributes.reach import Reach
@@ -13,9 +13,9 @@ from pyromb.core.attributes.reach import Reach
 pytestmark = pytest.mark.urbs
 
 
-def export(catchment: Catchment) -> tuple[list[str], dict[int, tuple[str, float, float]]]:
-    model = URBS("example")
-    vec, cat = model.splitVector(Traveller(catchment).getVector(model))
+def export(catchment: pyromb.Catchment) -> tuple[list[str], dict[int, tuple[str, float, float]]]:
+    model = pyromb.URBS("example")
+    vec, cat = model.splitVector(pyromb.Traveller(catchment).getVector(model))
     assert vec.startswith("example\n")
     assert "CATCHMENT DATA FILE = example.cat" in vec
     assert "! Error" not in vec
@@ -37,7 +37,7 @@ def export(catchment: Catchment) -> tuple[list[str], dict[int, tuple[str, float,
     ],
 )
 def test_six_basin_identity(vectors, reverse_nodes, reverse_reaches, expected) -> None:
-    builder = Builder()
+    builder = pyromb.Builder()
     junctions = builder.confluence(vectors.confluences)
     basins = builder.basin(vectors.centroids, vectors.basins)
     reaches = builder.reach(vectors.reaches)
@@ -46,7 +46,7 @@ def test_six_basin_identity(vectors, reverse_nodes, reverse_reaches, expected) -
         basins.reverse()
     if reverse_reaches:
         reaches.reverse()
-    catchment = Catchment(junctions, basins, reaches)
+    catchment = pyromb.Catchment(junctions, basins, reaches)
     catchment.connect()
     commands, rows = export(catchment)
 
@@ -60,12 +60,13 @@ def test_six_basin_identity(vectors, reverse_nodes, reverse_reaches, expected) -
             assert rain[i - 1] == f"ADD RAIN #{i} L=0.071 Sc=0.100000"
     assert commands[-3:] == ["ROUTE L=0.050 Sc=0.010000", "ADD RAIN #6 L=0.050 Sc=0.010000", "PRINT. c1"]
 
-def chain(first: int | None, second: int | None) -> Catchment:
+
+def chain(first: int | None, second: int | None) -> pyromb.Catchment:
     a = Basin("Upper", 0, 0, 1.25, 0.2)
     b = Basin("Lower", 1000, 0, 3.5, 0.7)
     a.index = first
     b.index = second
-    catchment = Catchment(
+    catchment = pyromb.Catchment(
         [Confluence("Outlet", 3000, 0, True)],
         [b, a],
         [Reach("R1", [(0, 0), (1000, 0)]), Reach("R2", [(1000, 0), (3000, 0)])],
@@ -88,12 +89,12 @@ def test_explicit_indices(first, second, upper, lower) -> None:
 @pytest.mark.parametrize("index", [7, 0, -1, True, 2.5, "3"])
 def test_invalid_or_duplicate_index(index) -> None:
     with pytest.raises(ValueError, match="index"):
-        Traveller(chain(index, 7)).getVector(URBS())
+        pyromb.Traveller(chain(index, 7)).getVector(pyromb.URBS())
 
 
 def test_dry_headwater_cannot_trigger_two_rain_commands_for_one_basin() -> None:
     # Starting on J used to visit B both before and after the tributary A.
-    catchment = Catchment(
+    catchment = pyromb.Catchment(
         [Confluence("J", 0, 0), Confluence("O", 2000, 0, True)],
         [Basin("A", 1000, 1000), Basin("B", 1000, 0)],
         [
@@ -104,18 +105,39 @@ def test_dry_headwater_cannot_trigger_two_rain_commands_for_one_basin() -> None:
     )
     catchment.connect()
     with pytest.raises(ValueError, match="headwater.*J"):
-        Traveller(catchment).getVector(URBS())
+        pyromb.Traveller(catchment).getVector(pyromb.URBS())
 
 
 def test_partial_or_consumed_traveller_cannot_produce_an_incomplete_pair() -> None:
     catchment = chain(None, None)
-    model = URBS()
-    traveller = Traveller(catchment)
+    model = pyromb.URBS()
+    traveller = pyromb.Traveller(catchment)
     first = traveller.getVector(model)
     with pytest.raises(ValueError, match="fresh Traveller"):
         traveller.getVector(model)
-    partial = Traveller(catchment)
+    partial = pyromb.Traveller(catchment)
     partial.next()
     with pytest.raises(ValueError, match="fresh Traveller"):
         partial.getVector(model)
-    assert Traveller(catchment).getVector(model) == first
+    assert pyromb.Traveller(catchment).getVector(model) == first
+
+
+def test_urbs(vectors) -> None:
+    model = pyromb.URBS()
+    builder = pyromb.Builder()
+    tr = builder.reach(vectors.reaches)
+    tc = builder.confluence(vectors.confluences)
+    tb = builder.basin(vectors.centroids, vectors.basins)
+
+    catchment = pyromb.Catchment(tc, tb, tr)
+    catchment.connect()
+    traveller = pyromb.Traveller(catchment)
+
+    urbs_vector = traveller.getVector(model)
+    vec_content, cat_content = model.splitVector(urbs_vector)
+    
+    assert vec_content
+    assert vec_content.startswith("URBS_Model")
+
+    assert cat_content
+    assert cat_content.startswith("Index,Name,Area,Imperviousness,IL,CL")

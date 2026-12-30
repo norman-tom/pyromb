@@ -29,24 +29,9 @@ class WBNM(Model):
     def getVector(self, traveller: Traveller) -> str:
         """Generate a WBNM runfile template from a connected catchment.
 
-        Parameters
-        ----------
-        traveller : Traveller
-            A fresh traveller at the catchment outlet. Create a new
-            traveller for each export.
-
-        Returns
-        -------
-        str
-            Runfile text with SINK marking the downstream terminal.
-            Storm and structure blocks require manual completion.
-
-        Raises
-        ------
-        ValueError
-            If the traveller is away from the outlet, no basins are found,
-            a basin uses the reserved name SINK, or a field cannot be
-            written in the fixed-width format.
+        Use a fresh traveller at the outlet for each export. SINK marks
+        the downstream terminal. A missing basin, a basin named SINK or
+        a non-printable or overlength field raises ValueError.
         """
         if traveller.position() != traveller.getStart():
             raise ValueError("WBNM export requires a fresh Traveller at the outlet")
@@ -102,11 +87,11 @@ class WBNM(Model):
         Confluence are not considered subareas in WBNM and will be passed over. 
         """
         ds = traveller.down(i)
-        node = traveller.getNode(ds)
-        if isinstance(node, Basin):
+        if isinstance(traveller.getNode(ds), Basin):
             return ds
-        if isinstance(node, Confluence) and node.isOut:
-            return traveller._endSentinel
+        if isinstance(traveller.getNode(ds), Confluence):
+            if traveller.getNode(ds).isOut:
+                return traveller._endSentinel
         return self._getDsIndex(traveller, ds)
 
     def _getDSSubArea(self, traveller: Traveller, index):
@@ -146,36 +131,22 @@ class WBNM(Model):
         # Return the location as a point
         return Point(co[0], co[1])
 
-    def _createValueBlock(self, value: object) -> str:
-        """Create a value block for insertion into a code block.
-
-        A value block holds a single runfile value, such as the number of
-        subareas (NUMBER_OF_SUBAREAS). Each field is 12 characters wide
-        with space padding. For example, the integer 6 becomes '           6'.
-
-        Parameters
-        ----------
-        value : object
-            Field value to format.
-
-        Returns
-        -------
-        str
-            A right-aligned field for integers and floats, or a left-aligned
-            field for other values.
-
-        Raises
-        ------
-        ValueError
-            If the text contains non-printable characters or exceeds
-            12 characters.
+    def _createValueBlock(self, value) -> str:
+        """Create a value block for insertions into a code block.
+        
+        Value blocks are a single value defined in the Runfile specification. \n
+        For example 'NUMBER_OF_SUBAREAS' 
+        would make up a single value block, and is part of the 'TOPOLOGY_BLOCK'. 
+        The value block is 12 characters wide with space padding.  
         """
         string = str(value)
         if not string.isprintable():
             raise ValueError("WBNM fields cannot contain control characters")
         if len(string) > 12:
             raise ValueError(f"WBNM fields allow at most 12 characters, received {len(string)}")
-        return string.rjust(12) if isinstance(value, (float, int)) else string.ljust(12)
+        if isinstance(value, float) or isinstance(value, int):
+            return string.rjust(12, ' ')
+        return string.ljust(12, ' ')
 
     def _createCodeBlock(self, blockName: str):
         """A code block is the grouping of values per the Runfile specification.
@@ -333,7 +304,7 @@ class SubArea(Basin):
     some additional attributes to the Basin used by WBNM.
     """
 
-    def __init__(self, basin: Basin) -> None:
+    def __init__(self, basin: Basin):
         x, y = basin.coordinates()
         super().__init__(name=basin.name, x=x, y=y, area=basin.area, fi=basin.fi)
         self._out: Point
