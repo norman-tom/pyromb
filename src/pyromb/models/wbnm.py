@@ -27,7 +27,27 @@ class WBNM(Model):
         self._subAreas: list[SubArea] = []
 
     def getVector(self, traveller: Traveller) -> str:
-        """Generate a template from a fresh traveller over a connected catchment."""
+        """Generate a WBNM runfile template from a connected catchment.
+
+        Parameters
+        ----------
+        traveller : Traveller
+            A fresh traveller at the catchment outlet. Create a new
+            traveller for each export.
+
+        Returns
+        -------
+        str
+            Runfile text with SINK marking the downstream terminal.
+            Storm and structure blocks require manual completion.
+
+        Raises
+        ------
+        ValueError
+            If the traveller is away from the outlet, no basins are found,
+            a basin uses the reserved name SINK, or a field cannot be
+            written in the fixed-width format.
+        """
         if traveller.position() != traveller.getStart():
             raise ValueError("WBNM export requires a fresh Traveller at the outlet")
         self._subAreas.clear()
@@ -127,7 +147,29 @@ class WBNM(Model):
         return Point(co[0], co[1])
 
     def _createValueBlock(self, value: object) -> str:
-        """Write one twelve-character field without breaking the record."""
+        """Create a value block for insertion into a code block.
+
+        A value block holds a single runfile value, such as the number of
+        subareas (NUMBER_OF_SUBAREAS). Each field is 12 characters wide
+        with space padding. For example, the integer 6 becomes '           6'.
+
+        Parameters
+        ----------
+        value : object
+            Field value to format.
+
+        Returns
+        -------
+        str
+            A right-aligned field for integers and floats, or a left-aligned
+            field for other values.
+
+        Raises
+        ------
+        ValueError
+            If the text contains non-printable characters or exceeds
+            12 characters.
+        """
         string = str(value)
         if not string.isprintable():
             raise ValueError("WBNM fields cannot contain control characters")

@@ -12,7 +12,11 @@ from ..core.traveller import Traveller
 
 
 class UrbsVectorWriter:
-    """Write the control file and record the basin indices used by rain commands."""
+    """Write URBS .vec file commands during a depth-first traversal.
+
+    The subcatchment_index_map links each basin's vertex position to the
+    index used by its RAIN or ADD RAIN command and its .cat row.
+    """
 
     def __init__(self, model_name: str = "URBS_Model") -> None:
         """Start a single export with no basin indices assigned."""
@@ -26,13 +30,36 @@ class UrbsVectorWriter:
         self._next_index = 1
 
     def step(self, traveller: Traveller) -> None:
-        """Generate the command for the current traversal step."""
+        """Determine the action for the current step and generate the URBS command.
+
+        Parameters
+        ----------
+        traveller : Traveller
+            The traveller for the catchment being built.
+        """
         self._state(traveller)
         if self._stateVector:
             self._control(self._stateVector[-1], traveller)
 
     def build_vec_file(self, traveller: Traveller) -> str:
-        """Build the control file and assign indices on this connected catchment."""
+        """Build the URBS .vec file content with its header and commands.
+
+        Parameters
+        ----------
+        traveller : Traveller
+            The traveller advanced from the outlet to the first headwater.
+
+        Returns
+        -------
+        str
+            The complete .vec file content, including the .cat file reference.
+
+        Raises
+        ------
+        ValueError
+            If a headwater is a confluence or an explicit basin index is
+            invalid or duplicated.
+        """
         # Reserve even those explicit indices whose basins are visited last.
         for pos, node in enumerate(traveller._catchment._vertices):
             if isinstance(node, Confluence) and not traveller.up(pos):
@@ -169,10 +196,25 @@ class UrbsVectorWriter:
 
 
 class UrbsCatWriter:
-    """Write basin attributes in input order using the vector writer's indices."""
+    """Write the URBS .cat file containing subcatchment data in CSV format."""
 
     def build_cat_file(self, traveller: Traveller, subcatchment_index_map: dict[int, int]) -> str:
-        """Join commands to rows by their shared vertex in this connected catchment."""
+        """Generate URBS .cat file content with subcatchment data.
+
+        Parameters
+        ----------
+        traveller : Traveller
+            The traveller that traversed the catchment.
+        subcatchment_index_map : dict[int, int]
+            Mapping from vertex positions to subcatchment indices produced
+            by the .vec writer for the same catchment.
+
+        Returns
+        -------
+        str
+            The complete .cat file content in CSV format. Rows follow basin
+            input order and match rain commands by index, not row number.
+        """
         csv_output = StringIO()
         writer = csv.writer(csv_output)
         writer.writerow(["Index", "Name", "Area", "Imperviousness", "IL", "CL"])
@@ -189,7 +231,19 @@ class UrbsCatWriter:
 
 
 class URBS(Model):
-    """Generate paired URBS control and catchment files from a fresh traveller."""
+    """Create URBS model files for input to the URBS runoff routing model.
+
+    A depth-first traversal generates the text commands for the .vec file.
+    Reach lengths are converted from metres to kilometres. Slopes, when
+    supplied, are written in m/m. The .cat file contains the corresponding
+    subcatchment data in CSV format.
+
+    Parameters
+    ----------
+    model_name : str, optional
+        Model title and base name of the referenced .cat file. Defaults to
+        URBS_Model.
+    """
 
     class Header(Enum):
         """Delimit the two files in the combined model string."""
@@ -202,10 +256,30 @@ class URBS(Model):
         self.model_name = model_name
 
     def getVector(self, traveller: Traveller) -> str:
-        """Return both files with a shared index for each basin.
+        """Generate the URBS control and catchment content.
 
-        Explicit basin indices must be unique positive integers. Unnumbered
-        basins receive the lowest available number in rain-command order.
+        Each RAIN or ADD RAIN command shares its index with the corresponding
+        .cat row. Explicit basin indices are reserved before traversal.
+        Unnumbered basins receive the lowest available positive integer in
+        rain-command order.
+
+        Parameters
+        ----------
+        traveller : Traveller
+            A fresh traveller at the outlet of a connected catchment.
+            Create a new traveller for each export.
+
+        Returns
+        -------
+        str
+            The .vec and .cat contents combined in one string. Use
+            splitVector to separate the two sections.
+
+        Raises
+        ------
+        ValueError
+            If traversal has already started, a headwater is a confluence,
+            or explicit basin indices are not unique positive integers.
         """
         if traveller.position() != traveller.getStart() or traveller._colour.any():
             raise ValueError("URBS export requires a fresh Traveller")
@@ -217,7 +291,18 @@ class URBS(Model):
         return f"{URBS.Header.CONTROL.value}\n{vec_content}\n{URBS.Header.CATCHMENT.value}\n{cat_content}"
 
     def splitVector(self, vector: str) -> tuple[str, str]:
-        """Separate the combined model string into .vec and .cat text."""
+        """Split the generated vector into control and catchment definition strings.
+
+        Parameters
+        ----------
+        vector : str
+            The combined string returned by getVector.
+
+        Returns
+        -------
+        tuple[str, str]
+            The .vec control text followed by the .cat subcatchment data.
+        """
         control_line_idx = 0
         catchment_line_idx = 0
         lines = vector.splitlines()
